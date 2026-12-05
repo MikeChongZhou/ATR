@@ -1,6 +1,6 @@
 # 本地会议录音
 
-这是一个 Windows 本地托盘录音工具。程序启动后默认显示英文界面，只显示托盘图标，右键图标可以打开菜单：
+这是一个以 Windows 为原有实现、正在增加 macOS 支持的本地托盘录音工具。Mac 版安装、构建、权限和当前限制见 [跨平台说明](CROSS_PLATFORM.md)。程序启动后默认显示英文界面，只显示托盘图标，右键图标可以打开菜单：
 
 - 🔴 Start Recording / ◼ Stop Recording
 - Text Window
@@ -10,6 +10,18 @@
 - Auto Screenshot: On / Auto Screenshot: Off
 - About
 - Exit
+
+## 多语言转写和翻译（1.0.14）
+
+实时录音和 Offline Transcript 支持选择英文（en）、中文（zh）、西班牙语（es）、葡萄牙语（pt）及自动检测（auto）。西语、葡语和自动检测使用多语言 Whisper，默认 small；可在 System Settings 的对应语言页选择 medium、large-v3 或 base。它们共用同一模型目录，无需按语言重复下载。现有中英模型配置保持不变；中英专用 Zipformer / Paraformer 和当前 SenseVoice 不出现在这些新语言选项中。自动检测按音频分段判断语言，短片段或频繁切换语言仍可能识别错误。
+
+实时 Recording & Text 和 Offline Transcript 的转写框下方均提供 Translation / 翻译区：选择目标语言，点击 Translate / 翻译，即可翻译上方全部文字；Offline 也可直接粘贴文字。实时录音期间可以点击翻译，处理点击时已有文字；也可勾选 Auto translate / 自动翻译，后台按顺序翻译新增转录并追加译文，原文持续更新。跟随音频分段出结果，延迟取决于分段长度和模型速度。切换目标语言会重新翻译全文；取消会关闭自动翻译；新录音会清空上一场译文。支持英文、简体中文、西班牙语和葡萄牙语。翻译复用 System Settings > Summary 中配置的模型与 API；默认本地运行，若用户配置远程 API，原文会发送给该 API。无需单独下载翻译模型。长文本逐段处理，不走纪要压缩；输出超限会报错。可保存译文；取消会在当前模型请求完成后停止，已完成内容保留。
+
+实时窗口可选择翻译方式：
+- **Independent model / 独立模型**：复用 Summary 中的 Qwen 服务，支持四种目标语言，翻译转录文字。
+- **Reuse Whisper / 复用转录模型**：仅适用于多语言 Whisper small / medium / large-v3 等；目标语言固定英文。开启 Auto translate 后，对后续送入的音频分段，先转录再由同一已加载实例执行语音翻译，不加载 Qwen。已有文字不能通过此模式补译；可切回独立模型翻译全文。共享模型仍增加推理时间，可能延后转录出字。英文模型页现在也可选择多语言 Whisper；默认英文 .en 模型保持不变。Zipformer / Paraformer / 当前 SenseVoice、Whisper .en / distil / turbo 不支持此模式。切换方式或关闭自动翻译后，旧任务译文会被丢弃。选择的翻译方式会保存；每次启动自动翻译默认关闭。
+
+现有 Qwen3 4B 可用于翻译，但本地短句试译曾出现葡语星期和截止时间误译；人名、日期、数字及重要内容应核对。0.6B / 0.8B 等小模型的翻译质量尚未验证。专用 TranslateGemma 4B 是后续评测候选，当前未内置。
 
 ## 功能
 
@@ -158,3 +170,39 @@ ollama run hf.co/lmstudio-community/Qwen3-1.7B-GGUF:Q4_K_M
 OpenAI-compatible URL: http://127.0.0.1:11434/v1/chat/completions
 Model: hf.co/lmstudio-community/Qwen3-1.7B-GGUF:Q4_K_M
 ```
+
+
+## 1.0.12 additions
+
+- Meeting name and app are detected before recording and can be edited. Saved
+  audio, text and screenshot folders include the meeting name. Detection is best
+  effort; select the right window if several meeting apps are open.
+- First launch offers to open model settings without downloading (updated in
+  1.0.13). Model downloads/preparation are started explicitly by the user.
+- System Settings → English / Chinese model presets now include Zipformer small
+  bilingual, SenseVoice Small INT8, and streaming Paraformer bilingual INT8.
+  Select a preset, download it, then save settings. The selected language's model
+  is used for both recording and Offline Transcript. These three CPU backends
+  process audio windows; Whisper-only decoding controls do not apply to them.
+
+See [CROSS_PLATFORM.md](CROSS_PLATFORM.md) for limitations and validation.
+
+
+## 1.0.13 model settings update
+
+- Summary presets add Qwen3.5 0.8B Q4_0; Qwen3 0.6B Q8_0 remains available.
+- The first launch asks whether to inspect model settings. Yes opens System
+  Settings → Summary; No continues normally. Neither answer downloads a model.
+  This one-time answer is remembered independently of model settings.
+- New English/Chinese recording and offline transcription defaults use 30-second
+  slices with 2-second overlap. Previously saved custom values are preserved;
+  Defaults restores the new values.
+
+
+## 1.0.14 multilingual transcription and translation
+
+- Recording and Offline add Spanish, Portuguese and automatic detection with multilingual Whisper presets. Existing model selections are preserved.
+- Offline and Recording & Text gain translation panels with target language, cancellation and text export, using the configured Summary model.
+- Live automatic translation processes new transcript text in order. Alternatively, reuse the already loaded multilingual Whisper instance for English speech translation of subsequent audio chunks. Unsupported ASR engines and English-only models are rejected.
+- Switching translation backend or target discards stale results; translation failure preserves original transcription.
+- Validation: 87 tests passed locally; an existing Chinese recording verified that one Whisper instance produces both the original and English translation. Translation quality is not scored.

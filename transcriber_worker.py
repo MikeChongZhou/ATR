@@ -46,15 +46,20 @@ def run_transcriber_process(input_queue: Any, output_queue: Any, config: dict[st
 
     model = None
     text_converter = make_text_converter(config)
+    from asr_models import infer_engine, SherpaEngine
+    engine = infer_engine(config)
     try:
-        from faster_whisper import WhisperModel
+        if engine == "whisper":
+            from faster_whisper import WhisperModel
+        else:
+            import sherpa_onnx
     except ImportError:
         output_queue.put({"kind": "missing"})
         output_queue.put({"kind": "done"})
         return
 
     try:
-        model = WhisperModel(
+        model = SherpaEngine(config) if engine != "whisper" else WhisperModel(
             config["model_path"],
             device=config["device"],
             compute_type=config["compute_type"],
@@ -86,8 +91,11 @@ def run_transcriber_process(input_queue: Any, output_queue: Any, config: dict[st
                 }
                 if config.get("initial_prompt"):
                     transcribe_options["initial_prompt"] = str(config["initial_prompt"])
-                segments, _info = model.transcribe(audio, **transcribe_options)
-                text = "".join(segment.text for segment in segments).strip()
+                if engine == "whisper":
+                    segments, _info = model.transcribe(audio, **transcribe_options)
+                    text = "".join(segment.text for segment in segments).strip()
+                else:
+                    text = model.transcribe(audio, config.get("sample_rate",16000))
                 if text and text_converter is not None:
                     text = text_converter.convert(text).strip()
             except Exception as exc:
@@ -105,6 +113,21 @@ def run_transcriber_process(input_queue: Any, output_queue: Any, config: dict[st
                         "text": text,
                     }
                 )
+            generation = job.get("translation_generation")
+            if generation is not None:
+                try:
+                    if engine != "whisper" or not model.model.is_multilingual:
+                        raise RuntimeError("Speech translation requires multilingual Whisper.")
+                    options = dict(transcribe_options, task="translate")
+                    options.pop("initial_prompt", None)  # Recognition prompts may force Chinese output.
+                    segments, _ = model.transcribe(audio, **options)
+                    translated = "".join(segment.text for segment in segments).strip()
+                    output_queue.put(dict(kind="translation", text=translated,
+                        translation_generation=generation, source_name=job.get("source_name"),
+                        start=job.get("start"), end=job.get("end")))
+                except Exception as exc:
+                    output_queue.put(dict(kind="translation_error", message=str(exc),
+                        translation_generation=generation))
     finally:
         with contextlib.suppress(Exception):
             del model
