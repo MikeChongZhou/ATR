@@ -164,7 +164,7 @@ class MultilingualRoutingTests(unittest.TestCase):
                 path = Path(directory) / 'translation.txt'
                 with patch.object(main.filedialog, 'asksaveasfilename', return_value=str(path)) as dialog:
                     panel.save_translation()
-                self.assertEqual(path.read_text(), 'La reunión es el viernes.')
+                self.assertEqual(path.read_text(encoding="utf-8"), 'La reunión es el viernes.')
                 self.assertEqual(dialog.call_args.kwargs['initialfile'], 'meeting_example_translation.txt')
             # Automatic mode translates each newly appended portion only once.
             app.transcript_without_existing_minutes.side_effect = lambda value: value
