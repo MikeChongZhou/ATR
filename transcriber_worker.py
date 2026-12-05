@@ -113,6 +113,21 @@ def run_transcriber_process(input_queue: Any, output_queue: Any, config: dict[st
                         "text": text,
                     }
                 )
+            generation = job.get("translation_generation")
+            if generation is not None:
+                try:
+                    if engine != "whisper" or not model.model.is_multilingual:
+                        raise RuntimeError("Speech translation requires multilingual Whisper.")
+                    options = dict(transcribe_options, task="translate")
+                    options.pop("initial_prompt", None)  # Recognition prompts may force Chinese output.
+                    segments, _ = model.transcribe(audio, **options)
+                    translated = "".join(segment.text for segment in segments).strip()
+                    output_queue.put(dict(kind="translation", text=translated,
+                        translation_generation=generation, source_name=job.get("source_name"),
+                        start=job.get("start"), end=job.get("end")))
+                except Exception as exc:
+                    output_queue.put(dict(kind="translation_error", message=str(exc),
+                        translation_generation=generation))
     finally:
         with contextlib.suppress(Exception):
             del model

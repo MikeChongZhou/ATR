@@ -262,3 +262,21 @@ to 30-second slices and 2-second overlap. Saved settings remain in force unless
 the user resets them. 73 tests pass, including one-time prompt navigation with
 no download, legacy startup-option suppression, new defaults and saved-value
 preservation.
+
+
+### 1.0.14: multilingual transcription and optional live translation
+
+Windows and macOS share Spanish / Portuguese / auto-detect Whisper presets,
+Offline and live translation panels, and an opt-in live automatic translation
+mode. Independent translation uses the configured Summary model/API. Shared
+Whisper translation uses the existing ASR worker/model instance for a second
+pass over each subsequent audio chunk, targets English only, and requires a
+multilingual model. It adds inference time and can delay captions. Switching
+backends invalidates stale translations. Source transcription survives
+translation errors. Existing model configurations and slice settings are kept.
+
+87 local tests pass, including UI/backend switching, model-instance reuse,
+unsupported model validation, incremental translation and stale result handling.
+A ten-second Chinese recording smoke test produced original and English text
+with one loaded Whisper small instance; this is not an accuracy benchmark.
+GitHub Actions builds Windows and macOS artifacts for this shared source batch.

@@ -50,7 +50,7 @@ from desktop_ui import (EmbeddedPanel, SummaryQueueView, MouseWheelRouter, CopyT
 
 
 APP_NAME = "Local Meeting Recorder"
-APP_VERSION = "1.0.13"
+APP_VERSION = "1.0.14"
 RECORD_SAMPLE_RATE = 48000
 TRANSCRIBE_SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -166,6 +166,17 @@ TRANSCRIPTION_MODEL_CONFIGS = {
         "simplify_chinese": True,
     },
 }
+TRANSCRIPTION_LANGUAGES = (("en", "English"), ("zh", "中文"),
+                           ("es", "Español"), ("pt", "Português"), ("auto", "Auto detect / 自动识别"))
+for _language in ("es", "pt", "auto"):
+    WHISPER_MODEL_PRESETS[_language] = [dict(p, language="" if _language == "auto" else _language)
+                                           for p in WHISPER_MODEL_PRESETS["zh"]]
+    TRANSCRIPTION_MODEL_CONFIGS[_language] = dict(
+        TRANSCRIPTION_MODEL_CONFIGS["zh"], language=None if _language == "auto" else _language,
+        initial_prompt=None, simplify_chinese=False)
+
+# English recording can also share a multilingual model with speech translation.
+WHISPER_MODEL_PRESETS["en"] += [dict(p, language="en") for p in WHISPER_MODEL_PRESETS["zh"]]
 WHISPER_MODEL = ENGLISH_WHISPER_MODEL
 LOCAL_MODEL_DIR = ENGLISH_MODEL_DIR
 FALLBACK_WHISPER_MODEL = CHINESE_WHISPER_MODEL
@@ -523,7 +534,7 @@ def models_directory() -> Path:
 
 
 def whisper_presets(language: str) -> list[dict[str, str]]:
-    return WHISPER_MODEL_PRESETS.get(language, WHISPER_MODEL_PRESETS[DEFAULT_TRANSCRIPTION_LANGUAGE]) + asr_models.presets(language)
+    return WHISPER_MODEL_PRESETS.get(language, WHISPER_MODEL_PRESETS[DEFAULT_TRANSCRIPTION_LANGUAGE]) + (asr_models.presets(language) if language in ("en", "zh") else [])
 
 
 def whisper_preset_by_id(language: str, preset_id: str) -> Optional[dict[str, str]]:
@@ -866,7 +877,7 @@ def default_realtime_settings() -> dict[str, Any]:
     english_preset = default_whisper_preset("en")
     chinese_preset = default_whisper_preset("zh")
     llm_preset = default_llm_preset()
-    return {
+    settings = {
         "microphone_mode": default_microphone_mode(),
         "sample_rate": TRANSCRIBE_SAMPLE_RATE,
         "whisper_device": WHISPER_DEVICE,
@@ -885,6 +896,7 @@ def default_realtime_settings() -> dict[str, Any]:
         "meeting_end_silence_seconds": 180.0,
         "meeting_end_microphone_release_seconds": 60.0,
         "meeting_end_reminder_seconds": 600.0,
+        "live_translation_backend": "independent",
         "llm_auto_setup": False,
         "llm_summary_enabled": True,
         "llm_summary_base_url": "http://127.0.0.1:8080/v1/chat/completions",
@@ -942,6 +954,14 @@ def default_realtime_settings() -> dict[str, Any]:
             },
         },
     }
+
+    for language in ("es", "pt", "auto"):
+        preset = default_whisper_preset(language)
+        settings["languages"][language] = dict(settings["languages"]["zh"],
+            model_preset=preset["id"], model_repo_id=preset["repo_id"],
+            model_name=preset["model_name"], model_dir=str(whisper_preset_local_dir(preset)),
+            language=preset["language"], initial_prompt="", simplify_chinese=False)
+    return settings
 
 
 def default_offline_transcript_settings() -> dict[str, Any]:
@@ -1054,6 +1074,7 @@ class RecordingSession:
     transcription_language: str = DEFAULT_TRANSCRIPTION_LANGUAGE
     realtime_settings: dict[str, Any] = field(default_factory=default_realtime_settings)
     recognition_prompt: str = ""
+    whisper_translation_generation: Optional[int] = None
     meeting_name: str = ""
     meeting_app: str = ""
     stop_event: threading.Event = field(default_factory=threading.Event)
@@ -1111,13 +1132,113 @@ class SummaryPaused(Exception):
     pass
 
 
-class TranscriptWindow:
+class TranslationPanelMixin:
+    """Shared manual translation of an immutable transcript snapshot."""
+
+    def build_translation_panel(self, panes) -> None:
+        self.translation_running = False
+        self.translation_cancel = threading.Event()
+        self.translation_file_stem = recording_file_stem()
+        translation = ttk.LabelFrame(panes, text="Translation / 翻译", padding=6)
+        panes.add(translation, weight=2)
+        tools = ttk.Frame(translation)
+        tools.pack(fill=tk.X)
+        SelectableLabel(tools, text="Target language / 目标语言").pack(side=tk.LEFT)
+        self.translation_target = tk.StringVar(value="中文")
+        self.translation_target_combo = ttk.Combobox(tools, textvariable=self.translation_target,
+            values=[label for code, label in TRANSCRIPTION_LANGUAGES if code != "auto"],
+            state="readonly", width=12)
+        self.translation_target_combo.pack(side=tk.LEFT, padx=6)
+        self.translate_button = ttk.Button(tools, text="Translate / 翻译", command=self.translate_transcript)
+        self.translate_button.pack(side=tk.LEFT)
+        ttk.Button(tools, text="Cancel / 取消", command=self.cancel_translation).pack(side=tk.LEFT, padx=4)
+        ttk.Button(tools, text="Save / 保存译文", command=self.save_translation).pack(side=tk.LEFT)
+        self.translation_status = tk.StringVar(value="Uses Summary model; check names, dates and numbers / 使用纪要模型，请核对译文")
+        SelectableLabel(translation, textvariable=self.translation_status).pack(anchor=tk.W)
+        output = ttk.Frame(translation)
+        output.pack(fill=tk.BOTH, expand=True)
+        self.translation_text = tk.Text(output, wrap=tk.WORD, height=6, padx=8, pady=6)
+        self.translation_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll = ttk.Scrollbar(output, command=self.translation_text.yview)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.translation_text.configure(yscrollcommand=scroll.set)
+        SelectableLabel(translation, text="Translates text present when clicked / 翻译点击时已有的文字").pack(anchor=tk.W)
+
+    def cancel_translation(self) -> None:
+        self.translation_cancel.set()
+        if self.translation_running:
+            self.translation_status.set("Cancelling after current model request / 当前请求结束后取消")
+
+    def save_translation(self) -> None:
+        text = self.translation_text.get("1.0", "end").strip()
+        if not text:
+            return
+        path = filedialog.asksaveasfilename(parent=self.window, defaultextension=".txt",
+            initialfile=f"{self.translation_file_stem}_translation.txt", filetypes=[("Text", "*.txt")])
+        if path:
+            try:
+                Path(path).write_text(text, encoding="utf-8")
+            except Exception as exc:
+                messagebox.showerror(self.window.title(), str(exc))
+
+    def request_translation(self, settings, prompt):
+        return self.app.call_local_llm_summary(
+            self.app.summary_url(settings), settings["llm_summary_model"], prompt,
+            0.2, float(settings.get("llm_summary_timeout_seconds", 300)), 1600,
+            settings=settings, system_prompt="You are a professional translator. Return only the faithful translation.")
+
+    def translate_transcript(self) -> None:
+        if self.translation_running:
+            return
+        if getattr(self, "is_transcribing", lambda: False)():
+            messagebox.showinfo(self.window.title(), "Stop or finish transcription before translating.")
+            return
+        text = self.text.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo(self.window.title(), "No text to translate. Paste text or transcribe audio first.")
+            return
+        session = getattr(self.app, "session", None)
+        self.translation_file_stem = getattr(self, "offline_file_stem", None) or getattr(session, "file_stem", None) or recording_file_stem()
+        target = self.translation_target.get()
+        settings = copy.deepcopy(self.app.realtime_settings)
+        self.translation_cancel.clear()
+        self.translation_running = True
+        self.translate_button.configure(state="disabled")
+        self.translation_text.delete("1.0", "end")
+        self.translation_status.set("Translating… / 正在翻译…")
+
+        def update(part, status, done=False):
+            if self.closed:
+                return
+            if part:
+                self.translation_text.insert("end", part + "\n\n")
+            self.translation_status.set(status)
+            if done:
+                self.translation_running = False
+                self.translate_button.configure(state="normal")
+
+        def worker():
+            try:
+                from translation import translate_text
+                translate_text(text, target, lambda prompt: self.request_translation(settings, prompt),
+                    cancelled=lambda: self.closed or self.translation_cancel.is_set() or self.app.shutting_down,
+                    progress=lambda part, i, total: self.app.ui_dispatcher.post(
+                        lambda: update(part, f"Translated {i}/{total}")))
+                self.app.ui_dispatcher.post(lambda: update("", "Translation complete / 翻译完成", True))
+            except Exception as exc:
+                message = str(exc)
+                self.app.ui_dispatcher.post(lambda: update("", "Translation stopped: " + message, True))
+        threading.Thread(target=worker, name="transcript-translation", daemon=True).start()
+
+
+class TranscriptWindow(TranslationPanelMixin):
     def __init__(self, root: tk.Tk, app: "MeetingRecorderApp", parent=None) -> None:
         self.root = root
         self.app = app
+        self.closed = False
         self.window = EmbeddedPanel(parent, app, "recording") if parent is not None else tk.Toplevel(root)
-        self.window.geometry("720x460")
-        self.window.minsize(420, 260)
+        self.window.geometry("900x640")
+        self.window.minsize(780, 460)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
 
         frame = ttk.Frame(self.window, padding=12)
@@ -1125,8 +1246,10 @@ class TranscriptWindow:
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
 
-        text_frame = ttk.Frame(frame)
-        text_frame.grid(row=0, column=0, sticky="nsew")
+        panes = ttk.Panedwindow(frame, orient=tk.VERTICAL)
+        panes.grid(row=0, column=0, sticky="nsew")
+        text_frame = ttk.Frame(panes)
+        panes.add(text_frame, weight=3)
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
 
@@ -1150,7 +1273,91 @@ class TranscriptWindow:
 
         self.copy_button = ttk.Button(button_row, command=self.copy_text)
         self.copy_button.pack(side=tk.RIGHT, ipadx=16, ipady=4)
+        self.build_translation_panel(panes)
+        self.auto_translate_var = tk.BooleanVar(value=False)
+        self.auto_translation_generation = 0
+        self.auto_translation_busy = False
+        self.auto_translation_timer = None
+        self.auto_translation_source = ""
+        self.auto_translation_committed = ""
+        self.auto_translation_cancel = threading.Event()
+        SelectableCheckbutton(button_row, text="Auto translate / 自动翻译",
+            variable=self.auto_translate_var, command=self.toggle_auto_translation).pack(side=tk.LEFT)
+        self.translation_target.trace_add("write", self.auto_translation_target_changed)
+        backend_row = ttk.Frame(frame)
+        backend_row.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        SelectableLabel(backend_row, text="Translation engine / 翻译方式").pack(side=tk.LEFT)
+        self.translation_backend = tk.StringVar(value="Independent model / 独立模型")
+        selector = ttk.Combobox(backend_row, textvariable=self.translation_backend, width=32,
+            values=("Independent model / 独立模型", "Reuse Whisper / 复用转录模型"), state="readonly")
+        selector.pack(side=tk.LEFT, padx=8)
+        selector.bind("<<ComboboxSelected>>", self.translation_backend_changed)
         self.refresh_language()
+        if app.realtime_settings.get("live_translation_backend") == "whisper":
+            self.translation_backend.set("Reuse Whisper / 复用转录模型")
+            self.translation_backend_changed(persist=False)
+
+    def reuses_whisper(self):
+        return self.translation_backend.get().startswith("Reuse Whisper")
+
+    def validate_shared_whisper(self):
+        from translation import whisper_translation_unavailable
+        session = getattr(self.app, "session", None)
+        config = (session.realtime_settings.get("languages", {}).get(session.transcription_language, {})
+                  if session is not None else None)
+        if config is None:
+            # Selection before recording is validated again against the actual session.
+            return True
+        reason = whisper_translation_unavailable(config)
+        if reason:
+            self.translation_status.set(reason)
+            return False
+        return True
+
+    def sync_whisper_translation(self):
+        session = getattr(self.app, "session", None)
+        if session is not None:
+            session.whisper_translation_generation = (self.auto_translation_generation
+                if not self.closed and self.reuses_whisper() and self.auto_translate_var.get() else None)
+
+    def translation_backend_changed(self, event=None, persist=True):
+        self.auto_translation_generation += 1
+        self.auto_translation_cancel.set()
+        self.translation_cancel.set()
+        self.translation_text.delete("1.0", "end")
+        self.auto_translation_committed = ""
+        if self.reuses_whisper():
+            self.translation_target_combo.configure(values=("English",))
+            self.translation_target.set("English")
+            if not self.validate_shared_whisper():
+                self.auto_translate_var.set(False)
+            else:
+                self.translation_status.set("Whisper translates new audio into English only; enable Auto translate / 仅翻译后续音频为英文")
+        else:
+            self.translation_target_combo.configure(values=[label for code, label in TRANSCRIPTION_LANGUAGES if code != "auto"])
+            self.translation_status.set("Uses the Summary model / 使用纪要模型")
+            self.auto_translation_source = self.app.transcript_without_existing_minutes(self.text.get("1.0", "end")).strip()
+            self.schedule_auto_translation()
+        self.sync_whisper_translation()
+        if persist:
+            self.app.realtime_settings["live_translation_backend"] = "whisper" if self.reuses_whisper() else "independent"
+            self.app.save_user_settings()
+
+    def receive_whisper_translation(self, session, result):
+        if (self.closed or not self.reuses_whisper() or not self.auto_translate_var.get()
+                or self.app.session is not session
+                or result.get("translation_generation") != self.auto_translation_generation):
+            return
+        if result.get("kind") == "translation_error":
+            self.auto_translate_var.set(False)
+            self.sync_whisper_translation()
+            self.translation_status.set("Whisper translation failed: " + str(result.get("message", "")))
+            return
+        text = str(result.get("text", "")).strip()
+        if text:
+            self.translation_text.insert("end", text + "\n\n")
+            self.translation_text.see("end")
+            self.translation_status.set("Whisper → English / Whisper 英文翻译")
 
     def refresh_language(self) -> None:
         self.window.title(self.app.t("transcript_title"))
@@ -1160,6 +1367,10 @@ class TranscriptWindow:
         if isinstance(self.window, EmbeddedPanel):
             self.root.withdraw()
             return
+        self.closed = True
+        self.translation_cancel.set()
+        self.auto_translation_cancel.set()
+        self.sync_whisper_translation()
         self.app.transcript_window = None
         self.window.destroy()
 
@@ -1170,6 +1381,134 @@ class TranscriptWindow:
             self.text.insert(tk.END, value)
         self.text.configure(state=tk.DISABLED)
         self.text.see(tk.END)
+        if value and self.auto_translate_var.get() and not self.reuses_whisper():
+            self.auto_translation_source = self.app.transcript_without_existing_minutes(value).strip()
+            self.schedule_auto_translation()
+
+    def reset_live_translation(self, file_stem=None) -> None:
+        self.auto_translation_generation += 1
+        self.auto_translation_cancel.set()
+        self.sync_whisper_translation()
+        self.auto_translation_source = ""
+        self.auto_translation_committed = ""
+        self.translation_text.delete("1.0", "end")
+        if file_stem:
+            self.translation_file_stem = file_stem
+
+    def toggle_auto_translation(self) -> None:
+        if self.reuses_whisper():
+            if self.auto_translate_var.get() and not self.validate_shared_whisper():
+                self.auto_translate_var.set(False)
+                self.sync_whisper_translation()
+                return
+            self.auto_translation_generation += 1
+            self.sync_whisper_translation()
+            self.translation_status.set("Whisper: translating new audio into English / 翻译后续音频为英文"
+                if self.auto_translate_var.get() else "Whisper translation off / 已关闭复用翻译")
+            return
+        if self.auto_translate_var.get():
+            if self.translation_running and not self.auto_translation_busy:
+                self.auto_translate_var.set(False)
+                self.translation_status.set("Finish or cancel manual translation first / 请先结束手动翻译")
+                return
+            self.reset_live_translation()
+            self.auto_translation_source = self.app.transcript_without_existing_minutes(
+                self.text.get("1.0", "end")).strip()
+            session = getattr(self.app, "session", None)
+            self.translation_file_stem = getattr(session, "file_stem", None) or recording_file_stem()
+            self.translation_status.set("Auto translation enabled / 已开启自动翻译")
+            self.schedule_auto_translation()
+        else:
+            self.auto_translation_generation += 1
+            self.auto_translation_cancel.set()
+            self.translation_status.set("Auto translation off / 已关闭自动翻译")
+
+    def auto_translation_target_changed(self, *args) -> None:
+        if self.reuses_whisper():
+            return
+        if self.auto_translate_var.get():
+            self.reset_live_translation(self.translation_file_stem)
+            self.auto_translation_source = self.app.transcript_without_existing_minutes(
+                self.text.get("1.0", "end")).strip()
+            self.schedule_auto_translation()
+
+    def schedule_auto_translation(self) -> None:
+        if not self.closed and self.auto_translate_var.get() and self.auto_translation_timer is None:
+            self.auto_translation_timer = self.root.after(400, self.pump_auto_translation)
+
+    def pump_auto_translation(self) -> None:
+        self.auto_translation_timer = None
+        if self.closed or self.reuses_whisper() or not self.auto_translate_var.get() or self.auto_translation_busy:
+            return
+        source = self.auto_translation_source
+        if source == self.auto_translation_committed or not source:
+            return
+        if not source.startswith(self.auto_translation_committed):
+            # Corrected transcript text requires a fresh translation, not a duplicate suffix.
+            self.reset_live_translation(self.translation_file_stem)
+            self.auto_translation_source = source
+        remaining = source[len(self.auto_translation_committed):].strip()
+        if not remaining:
+            self.auto_translation_committed = source
+            return
+        generation = self.auto_translation_generation
+        target = self.translation_target.get()
+        settings = copy.deepcopy(self.app.realtime_settings)
+        cancelled = threading.Event()
+        self.auto_translation_cancel = cancelled
+        self.auto_translation_busy = True
+        self.translation_running = True
+        self.translate_button.configure(state="disabled")
+        self.translation_status.set("Auto translating new text… / 正在自动翻译新增文字…")
+
+        def progress(part, index, total):
+            if self.closed or generation != self.auto_translation_generation:
+                return
+            self.translation_text.insert("end", part + "\n\n")
+            self.translation_text.see("end")
+            self.translation_status.set(f"Auto translated {index}/{total} / 自动翻译中")
+
+        def done(error=None):
+            if self.closed:
+                return
+            self.auto_translation_busy = False
+            self.translation_running = False
+            self.translate_button.configure(state="normal")
+            if generation == self.auto_translation_generation:
+                if error:
+                    self.auto_translate_var.set(False)
+                    self.translation_status.set("Auto translation stopped: " + error)
+                else:
+                    self.auto_translation_committed = source
+                    self.translation_status.set("Auto translation caught up / 自动翻译已跟上")
+            self.schedule_auto_translation()
+
+        def worker():
+            try:
+                from translation import translate_text
+                translate_text(remaining, target, lambda prompt: self.request_translation(settings, prompt),
+                    cancelled=lambda: cancelled.is_set() or self.closed or self.app.shutting_down,
+                    progress=lambda *args: self.app.ui_dispatcher.post(progress, *args))
+                self.app.ui_dispatcher.post(done)
+            except Exception as exc:
+                self.app.ui_dispatcher.post(done, str(exc))
+        threading.Thread(target=worker, name="live-auto-translation", daemon=True).start()
+
+    def translate_transcript(self) -> None:
+        if self.reuses_whisper():
+            self.auto_translate_var.set(True)
+            self.toggle_auto_translation()
+            return
+        if self.auto_translate_var.get():
+            self.schedule_auto_translation()
+        else:
+            super().translate_transcript()
+
+    def cancel_translation(self) -> None:
+        if self.auto_translate_var.get():
+            self.auto_translate_var.set(False)
+            self.toggle_auto_translation()
+        super().cancel_translation()
 
     def copy_text(self) -> None:
         value = self.text.get("1.0", tk.END).strip()
@@ -1401,7 +1740,7 @@ class AudioMciPlayer:
         return np.ascontiguousarray(array, dtype=np.float32)
 
 
-class OfflineTranscriptWindow:
+class OfflineTranscriptWindow(TranslationPanelMixin):
     def __init__(self, root: tk.Tk, app: "MeetingRecorderApp", parent=None) -> None:
         self.root = root
         self.app = app
@@ -1426,6 +1765,8 @@ class OfflineTranscriptWindow:
         self.worker_thread: Optional[threading.Thread] = None
         self.summary_thread: Optional[threading.Thread] = None
         self.summary_running = False
+        self.translation_running = False
+        self.translation_cancel = threading.Event()
         self.stop_event = threading.Event()
         self.active_event = threading.Event()
         self.transcriber_input_queue: Optional[Any] = None
@@ -1508,20 +1849,12 @@ class OfflineTranscriptWindow:
         basic.columnconfigure(1, weight=1)
 
         SelectableLabel(basic, text="Language").grid(row=0, column=0, sticky="w", columnspan=2)
-        SelectableRadiobutton(
-            basic,
-            text="English",
-            variable=self.language_var,
-            value="en",
-            command=self.apply_language_defaults,
-        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
-        SelectableRadiobutton(
-            basic,
-            text="Chinese",
-            variable=self.language_var,
-            value="zh",
-            command=self.apply_language_defaults,
-        ).grid(row=1, column=1, sticky="w", pady=(4, 0))
+        language_choices = ttk.Combobox(basic, textvariable=self.language_var,
+            values=[code for code, label in TRANSCRIPTION_LANGUAGES], state="readonly", width=12)
+        language_choices.grid(row=1, column=0, columnspan=2, sticky="ew")
+        language_choices.bind("<<ComboboxSelected>>", lambda event: self.apply_language_defaults())
+        SelectableLabel(basic, text="en English · zh 中文 · es Español · pt Português · auto",
+                        wraplength=260).grid(row=6, column=0, columnspan=2, sticky="w")
 
         self._add_entry(basic, "Slice sec", self.slice_seconds_var, 2)
         self._add_entry(basic, "Overlap sec", self.overlap_seconds_var, 3)
@@ -1619,8 +1952,10 @@ class OfflineTranscriptWindow:
         SelectableLabel(timing, textvariable=self.finished_var).grid(row=0, column=1, sticky="w")
         SelectableLabel(timing, textvariable=self.elapsed_var).grid(row=0, column=2, sticky="w")
 
-        text_frame = ttk.Frame(right)
-        text_frame.grid(row=3, column=0, sticky="nsew")
+        panes = ttk.Panedwindow(right, orient=tk.VERTICAL)
+        panes.grid(row=3, column=0, sticky="nsew")
+        text_frame = ttk.Frame(panes)
+        panes.add(text_frame, weight=3)
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
         self.text = tk.Text(text_frame, wrap=tk.WORD, undo=False, font=("Microsoft YaHei UI", 11), padx=10, pady=10)
@@ -1634,6 +1969,7 @@ class OfflineTranscriptWindow:
             pady=(0, 6)
         )
         ttk.Button(scroll_buttons, text="Down", width=6, command=lambda: self.text.yview_scroll(8, "units")).pack()
+        self.build_translation_panel(panes)
         self.refresh_buttons()
 
     def _add_entry(self, parent: ttk.Frame, label: str, variable: tk.Variable, row: int) -> None:
@@ -1805,6 +2141,9 @@ class OfflineTranscriptWindow:
         self.root.after(250, self.poll_audio_progress)
 
     def import_audio(self) -> None:
+        if self.translation_running:
+            messagebox.showinfo(self.window.title(), "Finish or cancel translation before importing another recording.")
+            return
         if self.is_transcribing():
             messagebox.showinfo(self.window.title(), "Please stop the current offline transcript first.")
             return
@@ -1820,6 +2159,8 @@ class OfflineTranscriptWindow:
             return
 
         path = Path(selected)
+        self.translation_text.delete("1.0", "end")
+        self.translation_status.set("Uses the Summary model. Check names, dates and numbers / 请核对姓名、日期和数字")
         self.audio_path = path
         self.duration_seconds = 0.0
         self.audio_state = "stopped"
@@ -1880,6 +2221,9 @@ class OfflineTranscriptWindow:
         self.player.seek_relative(delta_seconds)
 
     def start_transcript(self) -> None:
+        if self.translation_running:
+            messagebox.showinfo(self.window.title(), "Finish or cancel translation before restarting transcription.")
+            return
         if self.state == "paused":
             self.state = "running"
             self.active_event.set()
@@ -2469,6 +2813,7 @@ class OfflineTranscriptWindow:
             if choice and not self.save_settings(show_message=False):
                 return
         self.closed = True
+        self.translation_cancel.set()
         self.summary_running = False
         self.stop_event.set()
         self.active_event.set()
@@ -2529,7 +2874,7 @@ class SystemSettingsWindow:
         summary.columnconfigure(1, weight=1)
         self._add_summary_controls(summary)
 
-        for language, label in (("en", "English"), ("zh", "Chinese")):
+        for language, label in TRANSCRIPTION_LANGUAGES:
             frame = self._create_scrollable_tab(notebook, label)
             frame.columnconfigure(1, weight=1)
             self._add_language_controls(frame, language)
@@ -4029,20 +4374,12 @@ class MeetingRecorderApp:
         self.recording_options_auto_screenshot_var = tk.BooleanVar(value=self.auto_screenshot_enabled)
 
         SelectableLabel(frame, text=self.t("transcription_language")).pack(anchor=tk.W)
-        SelectableRadiobutton(
-            frame,
-            text=self.t("transcription_language_english"),
-            variable=self.recording_options_language_var,
-            value="en",
-            command=self.refresh_recording_prompt_text,
-        ).pack(anchor=tk.W, pady=(6, 0))
-        SelectableRadiobutton(
-            frame,
-            text=self.t("transcription_language_chinese"),
-            variable=self.recording_options_language_var,
-            value="zh",
-            command=self.refresh_recording_prompt_text,
-        ).pack(anchor=tk.W, pady=(4, 0))
+        language_options = ttk.Frame(frame)
+        language_options.pack(anchor=tk.W, fill=tk.X)
+        for index, (code, label) in enumerate(TRANSCRIPTION_LANGUAGES):
+            SelectableRadiobutton(language_options, text=label, variable=self.recording_options_language_var,
+                value=code, command=self.refresh_recording_prompt_text).grid(
+                    row=index // 3, column=index % 3, sticky="w", padx=(0, 12), pady=(4, 0))
         SelectableCheckbutton(
             frame,
             text=self.t("auto_screenshot_option"),
@@ -4224,10 +4561,15 @@ class MeetingRecorderApp:
 
         self.clear_transcript()
         if self.transcript_window is not None:
+            self.transcript_window.reset_live_translation(session.file_stem)
             self.transcript_window.set_text("")
         self.write_partial_transcript(session, "", force=True)
 
         self.session = session
+        if self.transcript_window is not None:
+            if self.transcript_window.reuses_whisper() and not self.transcript_window.validate_shared_whisper():
+                self.transcript_window.auto_translate_var.set(False)
+            self.transcript_window.sync_whisper_translation()
         with self.state_lock:
             self.state = "recording"
         self.update_tray_menu()
@@ -5111,6 +5453,12 @@ class MeetingRecorderApp:
                 message = str(result.get("message", ""))
                 self.root.after(0, lambda error=RuntimeError(message): self.show_transcription_runtime_warning(error))
                 continue
+            if kind in ("translation", "translation_error"):
+                def deliver(active_session=session, item=result):
+                    if self.transcript_window is not None:
+                        self.transcript_window.receive_whisper_translation(active_session, item)
+                self.ui_dispatcher.post(deliver)
+                continue
             if kind == "realtime":
                 text = str(result.get("text", "")).strip()
                 source_name = str(result.get("source_name", "source_speaker"))
@@ -5167,6 +5515,7 @@ class MeetingRecorderApp:
                         "start": job.start,
                         "end": job.end,
                         "audio": audio,
+                        "translation_generation": session.whisper_translation_generation,
                         "beam_size": max(
                             1,
                             int(language_config.get("beam_size", realtime_beam_size(session.transcription_language))),
@@ -5668,6 +6017,7 @@ class MeetingRecorderApp:
         max_tokens: int,
         settings: Optional[dict[str, Any]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        system_prompt: Optional[str] = None,
     ) -> str:
         settings = settings or self.realtime_settings
         if bool(settings.get("llm_server_managed", True)) and not self.ensure_managed_llm_server(settings):
@@ -5693,7 +6043,7 @@ class MeetingRecorderApp:
                     "messages": [
                         {
                             "role": "system",
-                            "content": (
+                            "content": system_prompt or (
                                 "You create accurate meeting minutes from transcripts. "
                                 "Do not invent facts, owners, dates, or decisions. "
                                 "Do not include reasoning or hidden thinking."
@@ -5743,6 +6093,8 @@ class MeetingRecorderApp:
             raise RuntimeError(f"Model request failed: {value}") from (value if isinstance(value, Exception) else None)
         data = value
 
+        if system_prompt and data.get("choices", [{}])[0].get("finish_reason") == "length":
+            raise RuntimeError("Translation output exceeded the token limit; no truncated translation was accepted.")
         text = self.extract_local_llm_text(data)
         if not text:
             logging.info("summary request returned empty text")
